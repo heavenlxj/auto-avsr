@@ -112,7 +112,10 @@ def _download(url, dest):
     import shutil
     import urllib.request
 
-    with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+    # Cloudflare behind storage.lipread.pro returns 403 for requests with NO
+    # User-Agent header — always send one.
+    req = urllib.request.Request(url, headers={"User-Agent": "lipread-worker/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
         shutil.copyfileobj(r, f)
 
 
