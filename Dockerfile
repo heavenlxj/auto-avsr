@@ -9,15 +9,13 @@ FROM pytorch/pytorch:2.2.2-cuda12.1-cudnn8-runtime
 
 WORKDIR /app
 
-# System deps (from the HF Space packages.txt: ffmpeg + opencv/mediapipe runtime libs)
+# System deps (mediapipe/opencv runtime libs; ffmpeg kept for compat but the
+# pipeline no longer shells out to it — load_video reads frames via cv2)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         libgl1 \
         libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/* \
-    && ffmpeg -y -f lavfi -i testsrc=duration=1:size=128x72:rate=25 \
-        -c:v libx264 -pix_fmt yuv420p /tmp/ffcheck.mp4 \
-    && ls -la /tmp/ffcheck.mp4
+    && rm -rf /var/lib/apt/lists/*
 
 # Python deps. torch/torchvision/torchaudio come from the base image.
 COPY requirements.txt .

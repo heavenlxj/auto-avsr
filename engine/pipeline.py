@@ -7,8 +7,8 @@ Auto-AVSR model on each segment. This makes the system work on fully silent
 recordings (the in-browser webcam case) where audio VAD is impossible.
 """
 import os
-import sys
 import subprocess
+import sys
 import tempfile
 import numpy as np
 
@@ -17,21 +17,31 @@ sys.path.insert(0, THIS_DIR)
 from local_infer import LocalVSR
 
 
+def _ffmpeg_exe():
+    """Prefer imageio-ffmpeg's bundled static ffmpeg (has libx264); fall back to
+    system ffmpeg. The RunPod base image's apt ffmpeg lacks libx264."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
 def normalize_video(path, hflip=False, fps=25, max_seconds=None):
     """Re-encode to fixed fps, optional un-mirror, strip audio, cap length.
     Returns temp path."""
     out = tempfile.mktemp(suffix=".mp4")
     vf = (["hflip"] if hflip else []) + [f"fps={fps}"]
-    cmd = ["ffmpeg", "-y"]
+    cmd = [_ffmpeg_exe(), "-y"]
     if max_seconds:
         cmd += ["-t", str(max_seconds)]
     cmd += ["-i", path, "-vf", ",".join(vf), "-c:v", "libx264",
             "-pix_fmt", "yuv420p", "-an", out]
     r = subprocess.run(cmd, capture_output=True)
     size = os.path.getsize(out) if os.path.exists(out) else -1
-    err = r.stderr.decode(errors="replace")[-800:] if r.stderr else ""
-    print(f"[normalize] rc={r.returncode} out_size={size}", flush=True)
+    print(f"[normalize] ffmpeg={cmd[0]} rc={r.returncode} out_size={size}", flush=True)
     if r.returncode != 0 or size <= 0:
+        err = r.stderr.decode(errors="replace")[-800:] if r.stderr else ""
         print(f"[normalize] ffmpeg stderr: {err}", flush=True)
         raise RuntimeError(f"ffmpeg normalize failed rc={r.returncode} out_size={size}")
     return out
@@ -110,6 +120,8 @@ class LipReader:
         self.fps = 25
 
     def transcribe(self, path, nbest=5, hflip=False, max_seconds=40):
+        # 25fps time-aligned normalization via ffmpeg (accuracy-critical: cv2
+        # frame sampling changes VAD segmentation and hurts WER)
         norm = normalize_video(path, hflip=hflip, fps=self.fps,
                                max_seconds=max_seconds)
         try:
@@ -144,9 +156,10 @@ class LipReader:
                 best = out
         return best
 
-    def _transcribe_norm(self, path, nbest=5):
+    def _transcribe_norm(self, path, nbest=5, hflip=False, max_frames=None):
         try:
-            roi = self.vsr.crop_sequence(path)      # T,96,96,3
+            roi = self.vsr.crop_sequence(path, hflip=hflip,
+                                         max_frames=max_frames)  # T,96,96,3
         except Exception as e:
             # mediapipe/retinaface raise if no face is found in any frame;
             # also catches empty-video / undecodable-video errors

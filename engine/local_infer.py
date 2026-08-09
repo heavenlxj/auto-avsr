@@ -78,23 +78,39 @@ class LocalVSR:
         except Exception:
             pass
 
-    def load_video(self, path):
+    def load_video(self, path, target_fps=25, hflip=False, max_frames=None):
+        """Read video frames as RGB uint8 (T,H,W,3), resampling to target_fps.
+
+        No ffmpeg dependency: cv2 reads the file directly; frame dropping is
+        used for fps normalization (original normalize_video needed libx264,
+        which the RunPod apt ffmpeg lacks)."""
         import cv2
         import numpy as np
         cap = cv2.VideoCapture(path)
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        step = max(1, round(src_fps / target_fps))
         frames = []
+        idx = 0
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            if self.enhance:
-                lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-                clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-                lab[:, :, 0] = clahe.apply(lab[:, :, 0])
-                rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-            frames.append(rgb)
+            if idx % step == 0:
+                if hflip:
+                    frame = cv2.flip(frame, 1)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                if self.enhance:
+                    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+                    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+                    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+                    rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+                frames.append(rgb)
+                if max_frames and len(frames) >= max_frames:
+                    break
+            idx += 1
         cap.release()
+        if not frames:
+            raise RuntimeError("no frames read from video")
         return np.stack(frames)  # T,H,W,3 uint8 RGB
 
     def set_decoder(self, beam_size=40, ctc_weight=0.1, penalty=0.0, lm_weight=0.0):
@@ -107,9 +123,9 @@ class LocalVSR:
         except Exception:
             pass
 
-    def crop_sequence(self, path):
+    def crop_sequence(self, path, hflip=False, max_frames=None):
         """Whole video -> aligned mouth-ROI uint8 sequence (T,96,96,3)."""
-        video = self.load_video(path)               # T,H,W,3 uint8 RGB
+        video = self.load_video(path, hflip=hflip, max_frames=max_frames)  # T,H,W,3 uint8 RGB
         landmarks = self.landmarks_detector(video)
         roi = self.video_process(video, landmarks)  # T,96,96,3 uint8
         return roi
