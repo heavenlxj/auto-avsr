@@ -141,8 +141,12 @@ class LipReader:
     def _transcribe_norm(self, path, nbest=5):
         try:
             roi = self.vsr.crop_sequence(path)      # T,96,96,3
-        except Exception:
-            # mediapipe/retinaface raise if no face is found in any frame
+        except Exception as e:
+            # mediapipe/retinaface raise if no face is found in any frame;
+            # also catches empty-video / undecodable-video errors
+            import traceback
+            print(f"[pipeline] crop_sequence FAILED: {type(e).__name__}: {e}", flush=True)
+            traceback.print_exc()
             return {"segments": [], "transcript": "", "n_segments": 0,
                     "no_face": True}
         tensor = self.vsr.roi_to_tensor(roi)        # T,1,88,88

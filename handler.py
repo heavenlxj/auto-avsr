@@ -141,6 +141,18 @@ def handler(job):
             _download(video_url, tmp)
         print(f"[{job['id']}] downloaded {os.path.getsize(tmp)} bytes in {time.time()-t0:.1f}s", flush=True)
 
+        # Diagnostic: verify cv2 can open the downloaded file (0 frames => undecodable)
+        try:
+            import cv2
+            _cap = cv2.VideoCapture(tmp)
+            _n = int(_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            _w = int(_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            _h = int(_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            print(f"[{job['id']}] cv2 open={_cap.isOpened()} frames={_n} {_w}x{_h}", flush=True)
+            _cap.release()
+        except Exception as e:
+            print(f"[{job['id']}] cv2 diag failed: {type(e).__name__}: {e}", flush=True)
+
         if emit_progress:
             runpod.serverless.progress_update(job, "transcribing")
 
