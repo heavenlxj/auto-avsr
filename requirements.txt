@@ -1,0 +1,10 @@
+runpod~=1.7.6
+mediapipe==0.10.9
+sentencepiece>=0.1.99
+opencv-python>=4.8
+scikit-image>=0.21
+numpy>=1.24,<2
+pytorch-lightning>=2.0,<3
+tqdm
+huggingface_hub>=0.20
+ffmpeg-python

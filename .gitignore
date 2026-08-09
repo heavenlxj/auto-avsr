@@ -1,0 +1,12 @@
+# Model weights live on the machine / RunPod cache, never in the repo
+models/
+miniforge.sh
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local test input
+test_input.json

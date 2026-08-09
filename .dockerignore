@@ -1,0 +1,11 @@
+.git
+.gitignore
+*.md
+*.pyc
+__pycache__/
+.venv/
+venv/
+test_input.json
+scripts/
+models/
+miniforge.sh
