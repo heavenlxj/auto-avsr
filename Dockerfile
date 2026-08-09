@@ -14,7 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         libgl1 \
         libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && ffmpeg -y -f lavfi -i testsrc=duration=1:size=128x72:rate=25 \
+        -c:v libx264 -pix_fmt yuv420p /tmp/ffcheck.mp4 \
+    && ls -la /tmp/ffcheck.mp4
 
 # Python deps. torch/torchvision/torchaudio come from the base image.
 COPY requirements.txt .

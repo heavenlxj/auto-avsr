@@ -27,7 +27,13 @@ def normalize_video(path, hflip=False, fps=25, max_seconds=None):
         cmd += ["-t", str(max_seconds)]
     cmd += ["-i", path, "-vf", ",".join(vf), "-c:v", "libx264",
             "-pix_fmt", "yuv420p", "-an", out]
-    subprocess.run(cmd, capture_output=True)
+    r = subprocess.run(cmd, capture_output=True)
+    size = os.path.getsize(out) if os.path.exists(out) else -1
+    err = r.stderr.decode(errors="replace")[-800:] if r.stderr else ""
+    print(f"[normalize] rc={r.returncode} out_size={size}", flush=True)
+    if r.returncode != 0 or size <= 0:
+        print(f"[normalize] ffmpeg stderr: {err}", flush=True)
+        raise RuntimeError(f"ffmpeg normalize failed rc={r.returncode} out_size={size}")
     return out
 
 
