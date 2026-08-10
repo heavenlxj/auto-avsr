@@ -111,10 +111,13 @@ print(f"Model ready in {time.time() - t0:.1f}s", flush=True)
 def _download(url, dest):
     import shutil
     import urllib.request
+    from urllib.parse import quote
 
     # Cloudflare behind storage.lipread.pro returns 403 for requests with NO
-    # User-Agent header — always send one.
-    req = urllib.request.Request(url, headers={"User-Agent": "lipread-worker/1.0"})
+    # User-Agent header — always send one. URL-encode non-ASCII chars too
+    # (Unicode filenames crash urllib's ascii request-line encoding).
+    safe = ":/%#?&=@[]!$'()*+,;~.-_"
+    req = urllib.request.Request(quote(url, safe=safe), headers={"User-Agent": "lipread-worker/1.0"})
     with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
         shutil.copyfileobj(r, f)
 
@@ -125,6 +128,13 @@ def handler(job):
     if not video_url:
         return {"error": "Missing 'video_url' in input."}
 
+    # Identity metadata passed through by the main backend — join logs back
+    # to tasks by task_id.
+    who = (f"job={job['id']} user={job_input.get('user_id', '-')} "
+           f"task={job_input.get('task_id', '-')} file={job_input.get('filename', '-')}")
+    print(f"[runpod] RUN {who} dur={job_input.get('video_duration')}s "
+          f"size={job_input.get('file_size')}", flush=True)
+
     hflip = bool(job_input.get("hflip", False))
     max_seconds = int(job_input.get("max_seconds", 40))
     nbest = int(job_input.get("nbest", 5))
@@ -132,6 +142,7 @@ def handler(job):
 
     # Download input video to a temp file
     tmp = tempfile.mktemp(suffix=".mp4")
+    t_start = time.time()
     try:
         t0 = time.time()
         if video_url.startswith("data:"):
@@ -142,7 +153,7 @@ def handler(job):
                 f.write(base64.b64decode(b64))
         else:
             _download(video_url, tmp)
-        print(f"[{job['id']}] downloaded {os.path.getsize(tmp)} bytes in {time.time()-t0:.1f}s", flush=True)
+        print(f"[runpod] {who} downloaded {os.path.getsize(tmp)} bytes in {time.time()-t0:.1f}s", flush=True)
 
         # Diagnostic: verify cv2 can open the downloaded file (0 frames => undecodable)
         try:
@@ -151,17 +162,17 @@ def handler(job):
             _n = int(_cap.get(cv2.CAP_PROP_FRAME_COUNT))
             _w = int(_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             _h = int(_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            print(f"[{job['id']}] cv2 open={_cap.isOpened()} frames={_n} {_w}x{_h}", flush=True)
+            print(f"[runpod] {who} cv2 open={_cap.isOpened()} frames={_n} {_w}x{_h}", flush=True)
             _cap.release()
         except Exception as e:
-            print(f"[{job['id']}] cv2 diag failed: {type(e).__name__}: {e}", flush=True)
+            print(f"[runpod] {who} cv2 diag failed: {type(e).__name__}: {e}", flush=True)
 
         if emit_progress:
             runpod.serverless.progress_update(job, "transcribing")
 
         t1 = time.time()
         out = READER.transcribe(tmp, nbest=nbest, hflip=hflip, max_seconds=max_seconds)
-        print(f"[{job['id']}] transcribed in {time.time()-t1:.1f}s "
+        print(f"[runpod] {who} transcribed in {time.time()-t1:.1f}s "
               f"({out['n_segments']} segments, {len(out['transcript'])} chars)", flush=True)
 
         segments = []
@@ -180,7 +191,7 @@ def handler(job):
                 ],
             })
 
-        return {
+        result = {
             "transcript": (out.get("transcript") or "").strip(),
             "segments": segments,
             "n_segments": out.get("n_segments", len(segments)),
@@ -189,8 +200,11 @@ def handler(job):
             "detector": DETECTOR,
             "device": _resolve_device(),
         }
+        print(f"[runpod] DONE {who} status=COMPLETED elapsed={time.time()-t_start:.1f}s "
+              f"({len(segments)} segs, {len(result['transcript'])} chars)", flush=True)
+        return result
     except Exception as e:
-        print(f"[{job['id']}] ERROR: {traceback.format_exc()}", flush=True)
+        print(f"[runpod] {who} ERROR elapsed={time.time()-t_start:.1f}s: {traceback.format_exc()}", flush=True)
         return {"error": f"{type(e).__name__}: {e}"}
     finally:
         try:

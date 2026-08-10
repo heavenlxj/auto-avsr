@@ -26,9 +26,18 @@ import uvicorn  # noqa: E402
 from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-API_TOKEN = os.environ.get("LIPREAD_API_TOKEN", "")
+# Defensive: env values sometimes carry trailing junk (e.g. "token=\n" from a
+# bad export). HTTP headers cannot carry CR/LF, so strip them here or the
+# service locks out every client. See docs/gpu-inference-concurrency.md.
+API_TOKEN = os.environ.get("LIPREAD_API_TOKEN", "").strip(" \t\r\n=")
 if not API_TOKEN:
     raise SystemExit("LIPREAD_API_TOKEN is required")
+
+# Concurrency guard: the GPU has ~3GB free VRAM and fp32 inference peaks at
+# ~2.2GB, so only 1 task may run at a time. Excess requests queue (FIFO) and
+# stay IN_QUEUE until a slot frees up. Tune via LIPREAD_MAX_CONCURRENCY.
+MAX_CONCURRENCY = int(os.environ.get("LIPREAD_MAX_CONCURRENCY", "1"))
+SEM = asyncio.Semaphore(MAX_CONCURRENCY)
 
 # Load model once at startup (prints progress, reuses handler module-level READER)
 from handler import READER  # noqa: E402
@@ -53,11 +62,15 @@ def _download_video(video_url: str) -> str:
     else:
         import shutil
         import urllib.request
+        from urllib.parse import quote
 
         # Cloudflare behind storage.lipread.pro returns 403 for requests with
-        # NO User-Agent header — always send one.
+        # NO User-Agent header — always send one. URL-encode non-ASCII chars
+        # (Unicode filenames crash urllib's ascii request-line encoding).
+        safe = ":/%#?&=@[]!$'()*+,;~.-_"
+        encoded_url = quote(video_url, safe=safe)
         req = urllib.request.Request(
-            video_url, headers={"User-Agent": "lipread-worker/1.0"}
+            encoded_url, headers={"User-Agent": "lipread-worker/1.0"}
         )
         with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
             shutil.copyfileobj(r, f)
@@ -122,24 +135,34 @@ async def _send_webhook(url: str, payload: dict) -> None:
 
 
 async def _run_job(job_id: str, video_url: str, opts: dict, webhook: str | None) -> None:
-    JOBS[job_id]["status"] = "IN_PROGRESS"
-    t0 = time.time()
-    try:
-        output = await asyncio.to_thread(
-            _transcribe,
-            video_url,
-            bool(opts.get("hflip", False)),
-            int(opts.get("max_seconds", 40)),
-            int(opts.get("nbest", 5)),
-        )
-        JOBS[job_id].update(status="COMPLETED", output=output)
-        print(f"[{job_id}] completed in {time.time()-t0:.1f}s "
-              f"({output['n_segments']} segs, {len(output['transcript'])} chars)", flush=True)
-    except Exception as e:
-        import traceback
+    # Wait for a concurrency slot (queues FIFO beyond MAX_CONCURRENCY).
+    # Job stays IN_QUEUE while waiting — clients can read queued_seconds.
+    meta = JOBS[job_id].get("meta", {})
+    who = (f"job={job_id} user={meta.get('user_id', '-')} "
+           f"task={meta.get('task_id', '-')} file={meta.get('filename', '-')}")
+    async with SEM:
+        JOBS[job_id]["status"] = "IN_PROGRESS"
+        t0 = time.time()
+        print(f"[bgpu] START {who} dur={meta.get('video_duration')}s "
+              f"size={meta.get('file_size')} queue_wait={t0 - JOBS[job_id].get('queued_at', t0):.1f}s",
+              flush=True)
+        try:
+            output = await asyncio.to_thread(
+                _transcribe,
+                video_url,
+                bool(opts.get("hflip", False)),
+                int(opts.get("max_seconds", 40)),
+                int(opts.get("nbest", 5)),
+            )
+            JOBS[job_id].update(status="COMPLETED", output=output)
+            print(f"[bgpu] DONE {who} status=COMPLETED elapsed={time.time()-t0:.1f}s "
+                  f"({output['n_segments']} segs, {len(output['transcript'])} chars)", flush=True)
+        except Exception as e:
+            import traceback
 
-        traceback.print_exc()
-        JOBS[job_id].update(status="FAILED", error=str(e))
+            traceback.print_exc()
+            JOBS[job_id].update(status="FAILED", error=str(e))
+            print(f"[bgpu] DONE {who} status=FAILED elapsed={time.time()-t0:.1f}s err={e}", flush=True)
     if webhook:
         await _send_webhook(webhook, {
             "id": job_id,
@@ -161,9 +184,31 @@ async def run(req: RunRequest, request: Request):
     if not video_url:
         raise HTTPException(status_code=400, detail="missing video_url")
     job_id = f"job-{uuid.uuid4().hex[:12]}"
-    JOBS[job_id] = {"status": "IN_QUEUE", "output": None, "error": None}
+    # Report the real concurrency state at submit time: if the semaphore is
+    # free, the job starts immediately (IN_PROGRESS); if busy, it queues
+    # (IN_QUEUE). Callers use this to decide whether to fall back — a
+    # transient IN_QUEUE (task not yet scheduled) would cause false fallbacks.
+    hint = "IN_QUEUE" if SEM.locked() else "IN_PROGRESS"
+    meta = {
+        "user_id": (req.input or {}).get("user_id"),
+        "task_id": (req.input or {}).get("task_id"),
+        "filename": (req.input or {}).get("filename"),
+        "video_duration": (req.input or {}).get("video_duration"),
+        "file_size": (req.input or {}).get("file_size"),
+    }
+    JOBS[job_id] = {
+        "status": hint, "output": None, "error": None,
+        "queued_at": time.time(), "meta": meta,
+    }
+    print(
+        f"[bgpu] SUBMIT job={job_id} user={meta.get('user_id', '-')} "
+        f"task={meta.get('task_id', '-')} file={meta.get('filename', '-')} "
+        f"dur={meta.get('video_duration')}s size={meta.get('file_size')} "
+        f"status={hint} url={video_url[:100]}",
+        flush=True,
+    )
     asyncio.create_task(_run_job(job_id, video_url, req.input or {}, req.webhook))
-    return {"id": job_id, "status": "IN_QUEUE"}
+    return {"id": job_id, "status": hint}
 
 
 @app.post("/runsync")
@@ -173,7 +218,7 @@ async def runsync(req: RunRequest, request: Request):
     if not video_url:
         raise HTTPException(status_code=400, detail="missing video_url")
     job_id = f"job-{uuid.uuid4().hex[:12]}"
-    JOBS[job_id] = {"status": "IN_QUEUE", "output": None, "error": None}
+    JOBS[job_id] = {"status": "IN_QUEUE", "output": None, "error": None, "queued_at": time.time()}
     await _run_job(job_id, video_url, req.input or {}, req.webhook)
     job = JOBS[job_id]
     return {"id": job_id, "status": job["status"], "output": job["output"], "error": job["error"]}
@@ -185,7 +230,29 @@ async def status(job_id: str, request: Request):
     job = JOBS.get(job_id)
     if not job:
         return {"id": job_id, "status": "error", "error": "job not found"}
-    return {"id": job_id, "status": job["status"], "output": job["output"], "error": job["error"]}
+    resp = {"id": job_id, "status": job["status"], "output": job["output"], "error": job["error"]}
+    if job.get("queued_at") is not None:
+        resp["queued_seconds"] = int(time.time() - job["queued_at"])
+    return resp
+
+
+@app.post("/cancel/{job_id}")
+async def cancel(job_id: str, request: Request):
+    """Cancel a queued job (frees its queue slot). In-flight jobs cannot be
+    interrupted mid-inference; they keep running to completion."""
+    _check_auth(request)
+    job = JOBS.get(job_id)
+    if not job:
+        return {"id": job_id, "status": "error", "error": "job not found"}
+    meta = job.get("meta", {})
+    who = (f"job={job_id} user={meta.get('user_id', '-')} task={meta.get('task_id', '-')}")
+    if job["status"] == "IN_QUEUE":
+        job["status"] = "CANCELLED"
+        job["error"] = "cancelled (fallback path)"
+        print(f"[bgpu] CANCEL {who} (queued job freed)", flush=True)
+        return {"id": job_id, "status": "CANCELLED"}
+    print(f"[bgpu] CANCEL {who} ignored (in-flight)", flush=True)
+    return {"id": job_id, "status": job["status"], "note": "in-flight, cannot cancel"}
 
 
 if __name__ == "__main__":
