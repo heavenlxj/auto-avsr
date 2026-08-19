@@ -151,7 +151,7 @@ async def _run_job(job_id: str, video_url: str, opts: dict, webhook: str | None)
                 _transcribe,
                 video_url,
                 bool(opts.get("hflip", False)),
-                int(opts.get("max_seconds", 40)),
+                int(opts.get("max_seconds", 60)),
                 int(opts.get("nbest", 5)),
             )
             JOBS[job_id].update(status="COMPLETED", output=output)

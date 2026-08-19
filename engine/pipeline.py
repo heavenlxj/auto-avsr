@@ -64,18 +64,26 @@ def smooth(x, k=3):
     return np.convolve(x, ker, mode="same")
 
 
-def segment_motion(motion, fps=25, thr_ratio=0.35, min_speech=0.50,
-                   min_gap=0.55, pad=0.16):
+def segment_motion(motion, fps=25, thr_ratio=0.25, min_speech=0.50,
+                   min_gap=0.55, pad=0.16, abs_floor=2.0):
     """Return list of (start_frame, end_frame) speech segments from motion.
     Tuned for SENTENCE-level splits: merge across intra-word mouth-closures,
-    only break on real ~0.5s+ pauses between utterances."""
+    only break on real ~0.5s+ pauses between utterances.
+
+    Threshold fix (2026-08-19): the global adaptive threshold
+    `thr = floor + thr_ratio*(peak-floor)` can be dragged too high by a
+    dominant loud segment early in the video (e.g. first 12s), which then
+    filters out quieter-but-real speech later in the clip (the "only first
+    30s transcribed" bug). We lower thr_ratio (0.35 -> 0.25) and enforce an
+    absolute floor (abs_floor=2.0) so late low-energy speech survives.
+    """
     m = smooth(motion, 5)
     if m.max() <= 1e-6:
         return [(0, len(m))]
     # adaptive threshold between the quiet floor and active level
     floor = np.percentile(m, 20)
     peak = np.percentile(m, 90)
-    thr = floor + thr_ratio * (peak - floor)
+    thr = max(floor + thr_ratio * (peak - floor), abs_floor)
     active = m > thr
 
     # collect runs of active frames
@@ -119,7 +127,7 @@ class LipReader:
                             det_device="cpu")
         self.fps = 25
 
-    def transcribe(self, path, nbest=5, hflip=False, max_seconds=40):
+    def transcribe(self, path, nbest=5, hflip=False, max_seconds=60):
         # 25fps time-aligned normalization via ffmpeg (accuracy-critical: cv2
         # frame sampling changes VAD segmentation and hurts WER)
         norm = normalize_video(path, hflip=hflip, fps=self.fps,
@@ -143,7 +151,7 @@ class LipReader:
             den += n
         return (num / den) if den else -1e9
 
-    def transcribe_auto(self, path, nbest=5, max_seconds=40):
+    def transcribe_auto(self, path, nbest=5, max_seconds=60):
         """Try both orientations, keep the higher-confidence one. Removes the
         'is the webcam mirrored?' guesswork."""
         best = None
