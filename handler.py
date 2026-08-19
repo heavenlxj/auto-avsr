@@ -5,7 +5,10 @@ Input (job["input"]):
     video_url:    str   — direct URL to a video file (mp4/mov/webm/...). REQUIRED.
     hflip:        bool  — horizontally flip the video (default false). Use if the
                           transcript comes out as gibberish (mirrored source).
-    max_seconds:  int   — cap video length (default 40, matches model training).
+    max_seconds:  int   — cap video length (default 60; backend passes the real
+                          video length so long clips are NOT truncated at 40s.
+                          Model is trained on <=40s; longer clips still work
+                          but WER may be slightly higher).
     nbest:        int   — beam-search hypotheses to return (default 5).
     progress:     bool  — emit per-utterance progress updates (default false).
 
@@ -136,7 +139,10 @@ def handler(job):
           f"size={job_input.get('file_size')}", flush=True)
 
     hflip = bool(job_input.get("hflip", False))
-    max_seconds = int(job_input.get("max_seconds", 40))
+    # Backend passes the real video length (max_seconds = duration+1). Default
+    # 60 covers product limit (MAX_VIDEO_DURATION_SEC=60) without truncating
+    # clips longer than the model's 40s training window.
+    max_seconds = int(job_input.get("max_seconds", 60))
     nbest = int(job_input.get("nbest", 5))
     emit_progress = bool(job_input.get("progress", False))
 
