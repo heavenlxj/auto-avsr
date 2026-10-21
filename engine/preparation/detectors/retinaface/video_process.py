@@ -32,20 +32,33 @@ def apply_transform(transform, img, std_size):
 
 
 def cut_patch(img, landmarks, height, width, threshold=5):
+    """Crop a ``(2*height, 2*width)`` patch centred on the landmarks.
+
+    Returns ``(patch, out_of_band)``: the patch is **always** produced (the
+    window is shifted inside the frame), and ``out_of_band`` flags the frames
+    whose landmark centre fell outside the expected band. Callers decide how
+    many flagged frames are tolerable — one flagged frame must not discard a
+    whole video (see ``crop_patch``).
+    """
     center_x, center_y = np.mean(landmarks, axis=0)
-    # Check for too much bias in height and width
-    if abs(center_y - img.shape[0] / 2) > height + threshold:
-        raise OverflowError("too much bias in height")
-    if abs(center_x - img.shape[1] / 2) > width + threshold:
-        raise OverflowError("too much bias in width")
+    # Detect too much bias in height and width (reported, no longer fatal)
+    out_of_band = (
+        abs(center_y - img.shape[0] / 2) > height + threshold
+        or abs(center_x - img.shape[1] / 2) > width + threshold
+    )
+    # Clamp the *centre*, not just the box: the patch then keeps its exact
+    # 2*height x 2*width shape instead of shrinking at the frame border.
+    # For in-band centres the clip is a no-op, so normal frames are unchanged.
+    cy = float(np.clip(center_y, height, max(height, img.shape[0] - height)))
+    cx = float(np.clip(center_x, width, max(width, img.shape[1] - width)))
     # Calculate bounding box coordinates
-    y_min = int(round(np.clip(center_y - height, 0, img.shape[0])))
-    y_max = int(round(np.clip(center_y + height, 0, img.shape[0])))
-    x_min = int(round(np.clip(center_x - width, 0, img.shape[1])))
-    x_max = int(round(np.clip(center_x + width, 0, img.shape[1])))
+    y_min = int(round(cy - height))
+    y_max = int(round(cy + height))
+    x_min = int(round(cx - width))
+    x_max = int(round(cx + width))
     # Cut the image
     cutted_img = np.copy(img[y_min:y_max, x_min:x_max])
-    return cutted_img
+    return cutted_img, out_of_band
 
 
 class VideoProcess:
@@ -86,6 +99,7 @@ class VideoProcess:
 
     def crop_patch(self, video, landmarks):
         sequence = []
+        n_bad = 0
         for frame_idx, frame in enumerate(video):
             window_margin = min(
                 self.window_margin // 2, frame_idx, len(landmarks) - 1 - frame_idx
@@ -105,13 +119,20 @@ class VideoProcess:
             transformed_frame, transformed_landmarks = self.affine_transform(
                 frame, smoothed_landmarks, self.reference, grayscale=self.convert_gray
             )
-            patch = cut_patch(
+            patch, out_of_band = cut_patch(
                 transformed_frame,
                 transformed_landmarks[self.start_idx : self.stop_idx],
                 self.crop_height // 2,
                 self.crop_width // 2,
             )
+            n_bad += int(out_of_band)
             sequence.append(patch)
+        # Frames whose mouth centre drifts off band (hand over mouth, profile,
+        # a lost/false detection) are still cropped — window-shifted, same
+        # shape. Only a majority of them makes the alignment meaningless, and
+        # then the caller reports "no usable face" instead of a silent success.
+        if sequence and n_bad > 0.5 * len(sequence):
+            return None
         return np.array(sequence)
 
     def interpolate_landmarks(self, landmarks):
