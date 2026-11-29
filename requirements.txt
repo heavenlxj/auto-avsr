@@ -9,3 +9,26 @@ tqdm
 huggingface_hub>=0.20
 ffmpeg-python
 imageio-ffmpeg>=0.4.9
+
+# ── fastapi ceiling: keeps mediapipe installable (build fix, 2026-10-21) ────
+# The image stopped building with:
+#     mediapipe 0.10.9 depends on protobuf<4 and >=3.11
+#     opentelemetry-proto 1.44.0 depends on protobuf<8.0 and >=5.0
+#
+# Root cause is an unbounded transitive requirement, not our code:
+#     runpod    -> fastapi[all]>=0.94.0     (no upper bound)
+#     fastapi   -> extra "all" adds opentelemetry-exporter-otlp-proto-http>=1.44.0
+#                 (fastapi 0.141.1 and older had NO opentelemetry in "all";
+#                  it appeared in 0.142.0)
+#     exporter  -> opentelemetry-proto==<same version>   (EXACT pin)
+#     proto>=1.28 -> protobuf>=5.0
+#     mediapipe 0.10.9 -> protobuf<4
+#
+# There is no way to satisfy protobuf both <4 and >=5, and the exporter's pin is
+# exact, so capping opentelemetry alone cannot work. The only place to cut the
+# chain is fastapi: 0.141.1 is the newest release whose "all" extra carries no
+# opentelemetry. runpod's own floor (>=0.94.0) is satisfied.
+#
+# Remove this pin when mediapipe is upgraded to a protobuf>=5 build AND the
+# model output has been re-validated (mediapipe 0.10.14+ would allow it).
+fastapi<0.142

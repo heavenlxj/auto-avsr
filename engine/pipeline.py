@@ -15,6 +15,7 @@ import numpy as np
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, THIS_DIR)
 from local_infer import LocalVSR
+from inference_errors import is_no_face_failure
 
 
 def _ffmpeg_exe():
@@ -183,10 +184,15 @@ class LipReader:
             roi = self.vsr.crop_sequence(path, hflip=hflip,
                                          max_frames=max_frames)  # T,96,96,3
         except Exception as e:
-            # mediapipe/retinaface raise if no face is found in any frame;
-            # also catches empty-video / undecodable-video errors
+            # Only the face-domain signals mean "no usable face" (a truthful
+            # empty result). Anything else — undecodable file, failing ffmpeg,
+            # CUDA/torch/OOM error — is an ENGINE fault and must propagate so
+            # the worker answers FAILED and the caller can retry or fall back,
+            # instead of reporting a silent 0-segment success that gets billed.
+            if not is_no_face_failure(e):
+                raise
             import traceback
-            print(f"[pipeline] crop_sequence FAILED: {type(e).__name__}: {e}", flush=True)
+            print(f"[pipeline] no usable face: {type(e).__name__}: {e}", flush=True)
             traceback.print_exc()
             return {"segments": [], "transcript": "", "n_segments": 0,
                     "no_face": True}
