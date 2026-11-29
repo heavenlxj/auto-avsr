@@ -29,9 +29,23 @@ def _ffmpeg_exe():
 
 def normalize_video(path, hflip=False, fps=25, max_seconds=None):
     """Re-encode to fixed fps, optional un-mirror, strip audio, cap length.
+
+    Also caps the long side to ``LIPREAD_MAX_FRAME_DIM`` (default 960) during
+    this first pass. Without it a 4K clip spends minutes in libx264 at full
+    resolution and saturates the CPU before ``load_video`` ever sees a frame —
+    the memory cap alone would not stop that host-level stall.
     Returns temp path."""
     out = tempfile.mktemp(suffix=".mp4")
+    try:
+        max_dim = int(os.environ.get("LIPREAD_MAX_FRAME_DIM", "960"))
+    except ValueError:
+        max_dim = 960
     vf = (["hflip"] if hflip else []) + [f"fps={fps}"]
+    if max_dim > 0:
+        vf.append(
+            f"scale=w='min({max_dim},iw)':h='min({max_dim},ih)':"
+            f"force_original_aspect_ratio=decrease"
+        )
     cmd = [_ffmpeg_exe(), "-y"]
     if max_seconds:
         cmd += ["-t", str(max_seconds)]

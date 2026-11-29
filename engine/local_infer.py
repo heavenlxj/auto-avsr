@@ -17,6 +17,8 @@ import time
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, THIS_DIR)  # so datamodule/espnet/cosine import as top-level
 
+from frame_utils import cap_frame_dim  # noqa: E402
+
 import torch
 import torchvision
 
@@ -83,9 +85,20 @@ class LocalVSR:
 
         No ffmpeg dependency: cv2 reads the file directly; frame dropping is
         used for fps normalization (original normalize_video needed libx264,
-        which the RunPod apt ffmpeg lacks)."""
+        which the RunPod apt ffmpeg lacks).
+
+        Frames are capped to ``LIPREAD_MAX_FRAME_DIM`` (default 960) before
+        being retained. Keeping every decoded frame at 4K used ~34 GB for a
+        58 s clip and OOMed the host; the mouth ROI is only 96x96.
+        """
         import cv2
         import numpy as np
+
+        try:
+            max_dim = int(os.environ.get("LIPREAD_MAX_FRAME_DIM", "960"))
+        except ValueError:
+            max_dim = 960
+
         cap = cv2.VideoCapture(path)
         src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         step = max(1, round(src_fps / target_fps))
@@ -96,6 +109,9 @@ class LocalVSR:
             if not ok:
                 break
             if idx % step == 0:
+                # Resize before CLAHE/colour conversion: this is the only
+                # full-resolution copy retained in the list.
+                frame = cap_frame_dim(frame, max_dim)
                 if hflip:
                     frame = cv2.flip(frame, 1)
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
