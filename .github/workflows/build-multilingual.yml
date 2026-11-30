@@ -34,7 +34,9 @@ jobs:
           file: ./multilingual/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/heavenlxj/auto-avsr-multilingual:latest
+          tags: |
+            ghcr.io/heavenlxj/auto-avsr-multilingual:latest
+            ghcr.io/heavenlxj/auto-avsr-multilingual:v2
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |

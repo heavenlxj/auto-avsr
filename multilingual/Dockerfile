@@ -28,7 +28,8 @@ RUN pip install --no-cache-dir \
         "python_speech_features==0.6" \
         "av==13.1.0" \
         "scipy==1.16.0" \
-        "scikit-image==0.25.2"
+        "scikit-image==0.25.2" \
+        "pandas==2.2.3"
 
 RUN pip install --no-cache-dir "tokenizers==0.21.2" "transformers==4.53.1" "sentencepiece==0.2.0"
 
