@@ -138,6 +138,56 @@ def _trim_video(path: Path, max_seconds: int, work: Path) -> Path:
     return out
 
 
+def _probe_duration(path: Path) -> float:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1", str(path),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        return max(0.0, float((proc.stdout or "").strip() or 0))
+    except Exception:
+        return 0.0
+
+
+def _build_segments(text: str, duration: float) -> list[dict]:
+    """Give the UI a real timeline instead of a single 0-duration segment.
+
+    CMLR/MultiVSR do not emit word-level timestamps. Split the transcript into
+    sentences and distribute the clip duration by character count. For a
+    one-sentence result (the common short-clip case) this yields one segment
+    covering the whole clip, which is still far better than 00:00-00:00.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    if duration <= 0:
+        return [{"start": 0.0, "end": 0.0, "text": text}]
+
+    parts = [
+        p.strip()
+        for p in re.split(r"(?<=[.!?。！？…])\s*", text)
+        if p.strip()
+    ]
+    if not parts:
+        parts = [text]
+    weights = [max(1, len(re.sub(r"\s+", "", p))) for p in parts]
+    total = sum(weights)
+    segments = []
+    cursor = 0.0
+    cumulative = 0
+    for i, (part, weight) in enumerate(zip(parts, weights)):
+        cumulative += weight
+        end = duration if i == len(parts) - 1 else round(duration * cumulative / total, 2)
+        if end <= cursor:
+            end = min(duration, round(cursor + 0.01, 2))
+        segments.append({"start": round(cursor, 2), "end": round(end, 2), "text": part})
+        cursor = end
+    return segments
+
+
 def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout,
@@ -253,11 +303,17 @@ def run_inference(job_input: dict) -> dict:
             else:
                 text = _transcribe_multivsr(video, language, work)
                 model = "multivsr"
+            duration = _probe_duration(video)
+            if duration <= 0:
+                try:
+                    duration = float(job_input.get("video_duration") or 0)
+                except (TypeError, ValueError):
+                    duration = 0.0
             return {
                 "transcript": text,
                 "language": language,
                 "model": model,
-                "segments": [{"start": 0, "end": 0, "text": text}],
+                "segments": _build_segments(text, duration),
                 "error": None,
             }
         except Exception as exc:

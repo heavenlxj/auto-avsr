@@ -36,7 +36,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/heavenlxj/auto-avsr-multilingual:latest
-            ghcr.io/heavenlxj/auto-avsr-multilingual:v3
+            ghcr.io/heavenlxj/auto-avsr-multilingual:v4
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
