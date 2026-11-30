@@ -33,7 +33,10 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-import runpod
+try:
+    import runpod
+except ImportError:  # cgpu runs the same inference code without the serverless SDK
+    runpod = None
 
 MODEL_ROOT = Path(
     os.environ.get("LIPREAD_MULTILINGUAL_MODEL_ROOT", "/runpod-volume/models/lipread-multilingual")
@@ -76,7 +79,9 @@ def _ensure_audio(path: Path, work: Path) -> Path:
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=16000",
             "-i", str(path), "-shortest", "-c:v", "copy", "-c:a", "aac",
-            "-map", "0:v:0", "-map", "1:a:0", str(out),
+            # Input 0 is the generated silence (audio-only); input 1 is the
+            # original video. Mapping 0:v:0 here fails for every silent clip.
+            "-map", "1:v:0", "-map", "0:a:0", str(out),
         ],
         check=True, timeout=120,
     )
@@ -99,9 +104,38 @@ def _link_cmlr_weights() -> None:
     for src, dst in pairs:
         if not src.exists():
             raise FileNotFoundError(f"missing model file: {src}")
-        if dst.is_symlink() or dst.exists():
+        if dst.is_symlink():
+            if dst.resolve() == src.resolve():
+                continue
             dst.unlink()
+        elif dst.exists():
+            # cgpu keeps the real CMLR weights under mpc001 already. Never
+            # delete a regular file here; only replace symlinks.
+            continue
         dst.symlink_to(src)
+
+
+def _trim_video(path: Path, max_seconds: int, work: Path) -> Path:
+    """Apply the same max_seconds cap as the English Auto-AVSR worker.
+
+    Chunked long-video tasks already submit short chunks; this protects the
+    direct-upload path and keeps a misconfigured client from paying for (and
+    waiting on) the whole file.
+    """
+    if max_seconds <= 0:
+        return path
+    out = work / "trimmed.mp4"
+    base = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
+            "-t", str(max_seconds)]
+    copy_cmd = base + ["-c", "copy", "-avoid_negative_ts", "make_zero", str(out)]
+    proc = subprocess.run(copy_cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        encode_cmd = base + [
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", str(out),
+        ]
+        subprocess.run(encode_cmd, check=True, timeout=300)
+    return out
 
 
 def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
@@ -190,8 +224,8 @@ def _transcribe_multivsr(video: Path, language: str, work: Path) -> str:
     return matches[-1].strip()
 
 
-def handler(job):
-    job_input = job.get("input") or {}
+def run_inference(job_input: dict) -> dict:
+    """Shared entry point for the RunPod handler and the cgpu HTTP server."""
     url = job_input.get("video_url") or job_input.get("url")
     language = str(job_input.get("language") or "").strip().lower()
     if not url:
@@ -201,11 +235,18 @@ def handler(job):
     if language not in MULTIVSR_LANGS | CMLR_LANGS:
         return {"error": f"Unsupported language: {language or '<empty>'}"}
 
+    try:
+        max_seconds = int(job_input.get("max_seconds") or 0)
+    except (TypeError, ValueError):
+        max_seconds = 0
+
     with tempfile.TemporaryDirectory(prefix="lipread-ml-") as tmp:
         work = Path(tmp)
         video = work / "input.mp4"
         try:
             _download(url, video)
+            if max_seconds > 0:
+                video = _trim_video(video, max_seconds, work)
             if language in CMLR_LANGS:
                 text = _transcribe_cmlr(video, work)
                 model = "cmlr"
@@ -226,5 +267,11 @@ def handler(job):
             }
 
 
+def handler(job):
+    return run_inference(job.get("input") or {})
+
+
 if __name__ == "__main__":
+    if runpod is None:
+        raise SystemExit("runpod SDK is not installed; run server.py for the cgpu service")
     runpod.serverless.start({"handler": handler})
