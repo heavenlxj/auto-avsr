@@ -11,28 +11,41 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir --upgrade pip
 
-# Runtime deps. Keep torch from the base image; pin the matching torchvision/
-# torchaudio so S3FD and CMLR's torchaudio import see the same ABI.
+# Keep torch from the base image; install matching torchvision/torchaudio first.
+RUN pip install --no-cache-dir "torchvision==0.22.1" "torchaudio==2.7.1" "numpy==2.2.6"
+
+# Scientific/vision stack, split from the LLM and serverless deps so pip's
+# resolver does not backtrack across the whole graph at once.
 RUN pip install --no-cache-dir \
-        "torchvision==0.22.1" "torchaudio==2.7.1" \
-        "numpy==2.2.6" \
         "opencv-contrib-python==4.12.0.88" \
         "mediapipe==0.10.9" \
         "decord==0.6.0" \
         "einops==0.8.2" \
-        "linear_attention_transformer==0.19.1" \
         "configargparse==1.7.1" \
         "hydra-core==1.3.2" \
         "omegaconf==2.3.0" \
-        "sentencepiece==0.2.0" \
-        "tokenizers==0.21.2" \
-        "transformers==4.53.1" \
         "scenedetect==0.6.6" \
         "python_speech_features==0.6" \
         "av==13.1.0" \
         "scipy==1.16.0" \
-        "scikit-image==0.25.2" \
-        "runpod==1.7.6"
+        "scikit-image==0.25.2"
+
+RUN pip install --no-cache-dir "tokenizers==0.21.2" "transformers==4.53.1" "sentencepiece==0.2.0"
+
+# MultiVSR's linear-attention modules; --no-deps then pin their direct deps
+# avoids the resolver trying every historical release of each helper.
+RUN pip install --no-cache-dir --no-deps "linear_attention_transformer==0.19.1" \
+    && pip install --no-cache-dir \
+        "axial-positional-embedding==0.3.12" \
+        "colt5-attention==0.11.2" \
+        "linformer==0.2.3" \
+        "local-attention==1.11.2" \
+        "product-key-memory==0.3.0" \
+        "torch-einops-utils==0.2.10"
+
+RUN pip install --no-cache-dir "runpod==1.7.6" \
+        "fastapi==0.115.0" "uvicorn==0.32.0" "pydantic==2.10.6"
+
 
 # Model code only; weights are on the network volume. Pinning by commit would
 # be better; these are the commits used during the cgpu evaluation.
