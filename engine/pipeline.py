@@ -18,6 +18,23 @@ from local_infer import LocalVSR
 from inference_errors import is_no_face_failure
 
 
+def release_gpu_cache() -> None:
+    """Release PyTorch's cached CUDA blocks after a job.
+
+    A long clip can leave a large allocator cache behind even after its tensors
+    are freed. The HTTP worker and the RunPod handler both end in
+    ``LipReader.transcribe``, so release here once for every inference path.
+    """
+    try:
+        import gc
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
+    except Exception:
+        pass
+
+
 def _ffmpeg_exe():
     """Prefer imageio-ffmpeg's bundled static ffmpeg (has libx264); fall back to
     system ffmpeg. The RunPod base image's apt ffmpeg lacks libx264."""
@@ -154,6 +171,7 @@ class LipReader:
                 os.remove(norm)
             except OSError:
                 pass
+            release_gpu_cache()
 
     def _mean_score(self, out):
         """Confidence proxy: frame-weighted mean of top-1 beam scores."""

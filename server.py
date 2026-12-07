@@ -41,6 +41,7 @@ SEM = asyncio.Semaphore(MAX_CONCURRENCY)
 
 # Load model once at startup (prints progress, reuses handler module-level READER)
 from handler import READER  # noqa: E402
+from pipeline import release_gpu_cache  # noqa: E402
 
 app = FastAPI(title="lipread-bgpu")
 JOBS: dict[str, dict] = {}  # job_id -> {status, output, error, created, backend}
@@ -111,6 +112,7 @@ def _transcribe(video_url: str, hflip: bool, max_seconds: int, nbest: int) -> di
             os.remove(tmp)
         except OSError:
             pass
+        release_gpu_cache()
 
 
 def _cuda_available() -> bool:
