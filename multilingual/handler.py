@@ -24,12 +24,16 @@ existing Auto-AVSR endpoint.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -37,6 +41,21 @@ try:
     import runpod
 except ImportError:  # cgpu runs the same inference code without the serverless SDK
     runpod = None
+
+WORKER_VERSION = "2026-12-22"
+
+
+def _env_number(name: str, default, cast, minimum):
+    try:
+        return max(minimum, cast(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return cast(default)
+
+
+DOWNLOAD_ATTEMPTS = _env_number("LIPREAD_ML_DOWNLOAD_ATTEMPTS", 3, int, 1)
+DOWNLOAD_BACKOFF_S = _env_number("LIPREAD_ML_DOWNLOAD_BACKOFF_S", 1.5, float, 0.0)
+_DOWNLOAD_SAFE_CHARS = ":/%#?&=@[]!$'()*+,;~.-_"
+_DOWNLOAD_UA = "lipread-multilingual-worker/1.0"
 
 MODEL_ROOT = Path(
     os.environ.get("LIPREAD_MULTILINGUAL_MODEL_ROOT", "/runpod-volume/models/lipread-multilingual")
@@ -51,12 +70,50 @@ MULTIVSR_LANGS = {
 CMLR_LANGS = {"zh"}
 
 
-def _download(url: str, dest: Path) -> None:
+def _download_once(url: str, dest: Path) -> None:
+    from urllib.parse import quote
+
+    # Cloudflare returns 403 without a UA; percent-encode non-ASCII URL chars
+    # because urllib encodes the request line as ASCII (Cyrillic/Chinese
+    # filenames raised UnicodeEncodeError at 0.0s).
     req = urllib.request.Request(
-        url, headers={"User-Agent": "lipread-multilingual-worker/1.0"}
+        quote(url, safe=_DOWNLOAD_SAFE_CHARS),
+        headers={"User-Agent": _DOWNLOAD_UA},
     )
     with urllib.request.urlopen(req, timeout=300) as src, dest.open("wb") as out:
         shutil.copyfileobj(src, out)
+
+
+def _is_retryable_download_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 425, 429) or exc.code >= 500
+    return isinstance(
+        exc,
+        (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException),
+    )
+
+
+def _download(url: str, dest: Path) -> None:
+    """Download with bounded retries for transient network/5xx errors."""
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            _download_once(url, dest)
+            return
+        except Exception as exc:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt >= DOWNLOAD_ATTEMPTS or not _is_retryable_download_error(exc):
+                raise
+            delay = DOWNLOAD_BACKOFF_S * (2 ** (attempt - 1))
+            print(
+                f"[multilingual] download retry attempt={attempt}/{DOWNLOAD_ATTEMPTS} "
+                f"in {delay:.1f}s error={type(exc).__name__}: {exc!r}",
+                flush=True,
+            )
+            if delay:
+                time.sleep(delay)
 
 
 def _has_audio(path: Path) -> bool:
@@ -199,7 +256,7 @@ def _transcribe_cmlr(video: Path, work: Path) -> str:
     _link_cmlr_weights()
     proc = _run(
         [
-            "python", "infer.py",
+            sys.executable, "infer.py",
             "config_filename=configs/CMLR_V_WER8.0.ini",
             f"data_filename={video}",
             "detector=mediapipe",
@@ -228,7 +285,7 @@ def _transcribe_multivsr(video: Path, language: str, work: Path) -> str:
     prep_dir = work / "prep"
     prep = _run(
         [
-            "python", str(MULTIVSR_DIR / "preprocess/run_pipeline.py"),
+            sys.executable, str(MULTIVSR_DIR / "preprocess/run_pipeline.py"),
             "--videofile", str(prepared),
             "--reference", "task",
             "--data_dir", str(prep_dir),
@@ -254,7 +311,7 @@ def _transcribe_multivsr(video: Path, language: str, work: Path) -> str:
 
     proc = _run(
         [
-            "python", "inference.py",
+            sys.executable, "inference.py",
             "--ckpt_path", str(MODEL_ROOT / "multivsr/model.pth"),
             "--visual_encoder_ckpt_path", str(MODEL_ROOT / "multivsr/feature_extractor.pth"),
             "--fpath", str(crop_mp4),

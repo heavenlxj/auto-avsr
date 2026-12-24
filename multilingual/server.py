@@ -1,16 +1,19 @@
-"""cgpu HTTP service for non-English lip reading (port 8001).
+"""HTTP service for non-English lip reading (MultiVSR/CMLR, port 8001).
 
-The existing port-8000 service stays untouched: it runs Auto-AVSR in the
-``lipread_cgpu`` conda env (torch 2.2.2). MultiVSR/CMLR need torch 2.7.1 and
-different Python packages, so they run as a separate systemd unit and conda
-env on the same 4090.
+The English Auto-AVSR service is separate (port 8000 on cgpu). MultiVSR/CMLR
+need torch 2.7.1 and different Python packages, so they run as a separate
+systemd unit / RunPod-compatible HTTP server on gpu54 (primary) and as a local
+rollback instance on cgpu.
 
 API is RunPod-compatible so the backend provider can use the same client:
   POST /run             {"input": {...}, "webhook": "..."} -> {id,status}
   GET  /status/{id}     -> {id,status,output,error,queued_seconds}
   POST /cancel/{id}     -> queued jobs only; in-flight jobs finish
   POST /runsync         -> run inline and return the output
-  GET  /health          -> liveness probe
+  GET  /health          -> liveness probe (gpu_free_mb + queue telemetry)
+
+Webhook delivery is retried with exponential backoff because a single timed-out
+callback used to leave the backend task stuck in ``processing``.
 
 Start:
   LIPREAD_ML_API_TOKEN=xxx PORT=8001 python server.py
@@ -20,14 +23,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import time
+import traceback
 import uuid
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
-from handler import run_inference
+from handler import WORKER_VERSION, run_inference
+
+_svc = (os.environ.get("LIPREAD_ML_SERVICE_NAME") or "multilingual").strip()
+SERVICE_NAME = _svc or "multilingual"
+LOG_TAG = f"[{SERVICE_NAME}]"
 
 API_TOKEN = (
     os.environ.get("LIPREAD_ML_API_TOKEN")
@@ -36,14 +45,45 @@ API_TOKEN = (
 if not API_TOKEN:
     raise SystemExit("LIPREAD_ML_API_TOKEN is required")
 
-# The 4090 is shared with the English service (~8.8GB resident). Keep one
-# multilingual job in flight; the semaphore queues the rest and reports
-# IN_QUEUE so the backend can fall back to RunPod instead of waiting.
-MAX_CONCURRENCY = int(os.environ.get("LIPREAD_ML_MAX_CONCURRENCY", "1"))
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        return max(minimum, float(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+# The 4090 is shared with the English service on cgpu (~8.8GB resident) and
+# dedicated on gpu54. Keep one multilingual job in flight by default; the
+# semaphore queues the rest and reports IN_QUEUE so the backend can fall back
+# to RunPod instead of waiting.
+MAX_CONCURRENCY = _env_int("LIPREAD_ML_MAX_CONCURRENCY", 1)
 SEM = asyncio.Semaphore(MAX_CONCURRENCY)
 
-app = FastAPI(title="lipread-cgpu-multilingual")
+WEBHOOK_TIMEOUT_S = _env_float("LIPREAD_ML_WEBHOOK_TIMEOUT_S", 15.0, 1.0)
+WEBHOOK_MAX_ATTEMPTS = _env_int("LIPREAD_ML_WEBHOOK_MAX_ATTEMPTS", 3)
+WEBHOOK_BACKOFF_S = _env_float("LIPREAD_ML_WEBHOOK_BACKOFF_S", 2.0, 0.0)
+
+# Keep terminal jobs long enough for the backend's stale-task poller to read
+# the result, while bounding the in-memory JOBS dict.
+JOB_RETENTION_S = _env_float("LIPREAD_ML_JOB_RETENTION_S", 6 * 3600.0, 60.0)
+_GPU_CACHE_TTL_S = 5.0
+
+ACTIVE_STATUSES = ("IN_QUEUE", "IN_PROGRESS")
+TERMINAL_STATUSES = ("COMPLETED", "FAILED", "CANCELLED", "CANCELED")
+
+app = FastAPI(title="lipread-multilingual")
 JOBS: dict[str, dict] = {}
+
+_gpu_probe_at = 0.0
+_gpu_free_cache: int | None = None
 
 
 def _check_auth(request: Request) -> None:
@@ -51,73 +91,191 @@ def _check_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-async def _send_webhook(url: str, payload: dict) -> None:
+def _probe_gpu_free_mb() -> int | None:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+        ).strip().splitlines()
+        if out:
+            return int(out[0].strip())
+    except Exception:
+        pass
+    return None
+
+
+def _gpu_free_mb() -> int | None:
+    """Cached nvidia-smi probe: backend calls /health before every submit."""
+    global _gpu_probe_at, _gpu_free_cache
+    now = time.monotonic()
+    if _gpu_probe_at and now - _gpu_probe_at < _GPU_CACHE_TTL_S:
+        return _gpu_free_cache
+    _gpu_free_cache = _probe_gpu_free_mb()
+    _gpu_probe_at = now
+    return _gpu_free_cache
+
+
+def _active_job_count() -> int:
+    return sum(1 for job in JOBS.values() if job.get("status") in ACTIVE_STATUSES)
+
+
+def _next_queue_status() -> str:
+    """Decide admission synchronously, before the background task starts.
+
+    Counting existing active jobs (instead of checking ``SEM.locked()``) closes
+    the race where two simultaneous /run requests could both be told
+    IN_PROGRESS before either task acquired the semaphore.
+    """
+    return "IN_QUEUE" if _active_job_count() >= MAX_CONCURRENCY else "IN_PROGRESS"
+
+
+def _prune_jobs(now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    cutoff = now - JOB_RETENTION_S
+    stale = []
+    for job_id, job in JOBS.items():
+        if job.get("status") not in TERMINAL_STATUSES:
+            continue
+        finished = job.get("finished_at")
+        if finished is None:
+            finished = job.get("queued_at", 0)
+        if finished < cutoff:
+            stale.append(job_id)
+    for job_id in stale:
+        JOBS.pop(job_id, None)
+    if stale:
+        print(f"{LOG_TAG} pruned {len(stale)} old job(s)", flush=True)
+    return len(stale)
+
+
+def _redact_url(url: str) -> str:
+    return url.split("?", 1)[0][:140]
+
+
+async def _send_webhook(url: str, payload: dict, job_id: str | None = None) -> bool:
+    """POST the result with retries; returns True when the backend got 2xx."""
     import aiohttp
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=15)
-            ) as resp:
-                if resp.status != 200:
-                    print(f"[cgpu-ml] webhook non-200: {resp.status}", flush=True)
-    except Exception as exc:
-        print(f"[cgpu-ml] webhook failed: {exc}", flush=True)
+    label = job_id or str(payload.get("id") or "?")
+    timeout = aiohttp.ClientTimeout(total=WEBHOOK_TIMEOUT_S)
+    async with aiohttp.ClientSession() as session:
+        for attempt in range(1, WEBHOOK_MAX_ATTEMPTS + 1):
+            retryable = True
+            try:
+                async with session.post(url, json=payload, timeout=timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        if attempt > 1:
+                            print(
+                                f"{LOG_TAG} webhook delivered job={label} "
+                                f"attempt={attempt}/{WEBHOOK_MAX_ATTEMPTS}",
+                                flush=True,
+                            )
+                        return True
+                    body = ""
+                    try:
+                        body = (await resp.text())[:200]
+                    except Exception:
+                        pass
+                    detail = f"HTTP {resp.status} body={body!r}"
+                    retryable = resp.status in (408, 425, 429) or resp.status >= 500
+            except Exception as exc:
+                # TimeoutError has an empty str(); include the class name.
+                detail = f"{type(exc).__name__}: {exc!r}"
+                retryable = True
+
+            if attempt >= WEBHOOK_MAX_ATTEMPTS or not retryable:
+                print(
+                    f"{LOG_TAG} webhook failed job={label} "
+                    f"attempt={attempt}/{WEBHOOK_MAX_ATTEMPTS} "
+                    f"url={_redact_url(url)} error={detail}",
+                    flush=True,
+                )
+                return False
+
+            delay = WEBHOOK_BACKOFF_S * (2 ** (attempt - 1))
+            print(
+                f"{LOG_TAG} webhook retry job={label} "
+                f"attempt={attempt}/{WEBHOOK_MAX_ATTEMPTS} in {delay:.1f}s "
+                f"error={detail}",
+                flush=True,
+            )
+            await asyncio.sleep(delay)
+    return False
 
 
 async def _run_job(job_id: str, job_input: dict, webhook: str | None) -> None:
-    meta = JOBS[job_id].get("meta", {})
-    who = (
-        f"job={job_id} user={meta.get('user_id', '-')} "
-        f"task={meta.get('task_id', '-')} file={meta.get('filename', '-')} "
-        f"lang={job_input.get('language', '-')}"
-    )
     async with SEM:
-        JOBS[job_id]["status"] = "IN_PROGRESS"
+        job = JOBS.get(job_id)
+        if job is None:
+            return
+        if job.get("status") == "CANCELLED":
+            print(
+                f"{LOG_TAG} SKIP cancelled job={job_id} (never acquired GPU)",
+                flush=True,
+            )
+            return
+        meta = job.get("meta", {})
+        job["status"] = "IN_PROGRESS"
+        job["started_at"] = time.time()
         t0 = time.time()
+        who = (
+            f"job={job_id} user={meta.get('user_id', '-')} "
+            f"task={meta.get('task_id', '-')} file={meta.get('filename', '-')} "
+            f"lang={job_input.get('language', '-')}"
+        )
         print(
-            f"[cgpu-ml] START {who} dur={meta.get('video_duration')}s "
+            f"{LOG_TAG} START {who} dur={meta.get('video_duration')}s "
             f"size={meta.get('file_size')} queue_wait="
-            f"{t0 - JOBS[job_id].get('queued_at', t0):.1f}s",
+            f"{t0 - job.get('queued_at', t0):.1f}s",
             flush=True,
         )
         try:
             output = await asyncio.to_thread(run_inference, job_input)
             if output.get("error"):
-                JOBS[job_id].update(status="FAILED", error=output["error"])
+                job.update(status="FAILED", error=output["error"])
                 print(
-                    f"[cgpu-ml] DONE {who} status=FAILED "
+                    f"{LOG_TAG} DONE {who} status=FAILED "
                     f"elapsed={time.time() - t0:.1f}s err={output['error'][:300]}",
                     flush=True,
                 )
             else:
-                JOBS[job_id].update(status="COMPLETED", output=output)
+                job.update(status="COMPLETED", output=output)
                 print(
-                    f"[cgpu-ml] DONE {who} status=COMPLETED "
+                    f"{LOG_TAG} DONE {who} status=COMPLETED "
                     f"elapsed={time.time() - t0:.1f}s "
                     f"chars={len(output.get('transcript') or '')}",
                     flush=True,
                 )
         except Exception as exc:
-            import traceback
-
             traceback.print_exc()
-            JOBS[job_id].update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
+            job.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
             print(
-                f"[cgpu-ml] DONE {who} status=FAILED "
-                f"elapsed={time.time() - t0:.1f}s err={exc}",
+                f"{LOG_TAG} DONE {who} status=FAILED "
+                f"elapsed={time.time() - t0:.1f}s err={type(exc).__name__}: {exc}",
                 flush=True,
             )
+        finally:
+            job["finished_at"] = time.time()
     if webhook:
         await _send_webhook(
             webhook,
             {
                 "id": job_id,
-                "status": JOBS[job_id]["status"],
-                "output": JOBS[job_id].get("output"),
-                "error": JOBS[job_id].get("error"),
+                "status": job["status"],
+                "output": job.get("output"),
+                "error": job.get("error"),
             },
+            job_id=job_id,
         )
+
+
+def _log_task_error(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        print(f"{LOG_TAG} background job crashed: {type(exc).__name__}: {exc}", flush=True)
 
 
 class RunRequest(BaseModel):
@@ -127,7 +285,16 @@ class RunRequest(BaseModel):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "cgpu-multilingual"}
+    statuses = [job.get("status") for job in JOBS.values()]
+    return {
+        "status": "ok",
+        "service": SERVICE_NAME,
+        "version": WORKER_VERSION,
+        "gpu_free_mb": _gpu_free_mb(),
+        "max_concurrency": MAX_CONCURRENCY,
+        "in_progress": sum(1 for s in statuses if s == "IN_PROGRESS"),
+        "queued": sum(1 for s in statuses if s == "IN_QUEUE"),
+    }
 
 
 @app.get("/status/probe")
@@ -139,6 +306,7 @@ async def probe():
 @app.post("/run")
 async def run(req: RunRequest, request: Request):
     _check_auth(request)
+    _prune_jobs()
     job_input = req.input or {}
     if not (job_input.get("video_url") or job_input.get("url")):
         raise HTTPException(status_code=400, detail="missing video_url")
@@ -150,7 +318,7 @@ async def run(req: RunRequest, request: Request):
         )
 
     job_id = f"ml-{uuid.uuid4().hex[:12]}"
-    hint = "IN_QUEUE" if SEM.locked() else "IN_PROGRESS"
+    hint = _next_queue_status()
     meta = {
         "user_id": job_input.get("user_id"),
         "task_id": job_input.get("task_id"),
@@ -163,23 +331,27 @@ async def run(req: RunRequest, request: Request):
         "output": None,
         "error": None,
         "queued_at": time.time(),
+        "finished_at": None,
         "meta": meta,
         "language": language,
     }
     print(
-        f"[cgpu-ml] SUBMIT job={job_id} user={meta.get('user_id', '-')} "
+        f"{LOG_TAG} SUBMIT job={job_id} user={meta.get('user_id', '-')} "
         f"task={meta.get('task_id', '-')} file={meta.get('filename', '-')} "
         f"dur={meta.get('video_duration')}s size={meta.get('file_size')} "
-        f"lang={language} status={hint} url={str(job_input.get('video_url') or job_input.get('url'))[:100]}",
+        f"lang={language} status={hint} "
+        f"url={str(job_input.get('video_url') or job_input.get('url'))[:100]}",
         flush=True,
     )
-    asyncio.create_task(_run_job(job_id, job_input, req.webhook))
+    task = asyncio.create_task(_run_job(job_id, job_input, req.webhook))
+    task.add_done_callback(_log_task_error)
     return {"id": job_id, "status": hint}
 
 
 @app.post("/runsync")
 async def runsync(req: RunRequest, request: Request):
     _check_auth(request)
+    _prune_jobs()
     job_input = req.input or {}
     if not (job_input.get("video_url") or job_input.get("url")):
         raise HTTPException(status_code=400, detail="missing video_url")
@@ -189,11 +361,12 @@ async def runsync(req: RunRequest, request: Request):
         "output": None,
         "error": None,
         "queued_at": time.time(),
+        "finished_at": None,
         "meta": {},
         "language": str(job_input.get("language") or "").strip().lower(),
     }
     await _run_job(job_id, job_input, None)
-    job = JOBS[job_id]
+    job = JOBS.get(job_id, {"status": "FAILED", "error": "job vanished"})
     return {
         "id": job_id,
         "status": job["status"],
@@ -229,7 +402,8 @@ async def cancel(job_id: str, request: Request):
     if job["status"] == "IN_QUEUE":
         job["status"] = "CANCELLED"
         job["error"] = "cancelled (fallback path)"
-        print(f"[cgpu-ml] CANCEL job={job_id} (queued job freed)", flush=True)
+        job["finished_at"] = time.time()
+        print(f"{LOG_TAG} CANCEL job={job_id} (queued job freed)", flush=True)
         return {"id": job_id, "status": "CANCELLED"}
     return {
         "id": job_id,
@@ -240,7 +414,8 @@ async def cancel(job_id: str, request: Request):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8001"))
-    # cgpu exposes this through the reverse SSH tunnel only; do not bind the
-    # public interface. Override only for an explicit local test.
+    # Lookup is through the reverse SSH tunnel only; do not bind the public
+    # interface. Override only for an explicit local test.
     host = os.environ.get("LIPREAD_ML_BIND_HOST", "127.0.0.1")
+    print(f"{LOG_TAG} starting version={WORKER_VERSION} port={port} host={host}", flush=True)
     uvicorn.run(app, host=host, port=port)
