@@ -84,6 +84,33 @@ JOBS: dict[str, dict] = {}
 
 _gpu_probe_at = 0.0
 _gpu_free_cache: int | None = None
+_last_health_snapshot: tuple | None = None
+
+
+def _active_jobs_summary() -> str:
+    """Compact snapshot of jobs currently holding/awaiting the GPU."""
+    now = time.time()
+    parts: list[str] = []
+    for jid, job in JOBS.items():
+        status = job.get("status")
+        if status not in ACTIVE_STATUSES:
+            continue
+        meta = job.get("meta") or {}
+        started = job.get("started_at") or job.get("queued_at") or now
+        parts.append(
+            f"{jid}:{status}:lang={job.get('language') or '-'}:"
+            f"task={meta.get('task_id') or '-'}:age={now - started:.1f}s"
+        )
+    return ",".join(parts) or "-"
+
+
+def _job_brief(job_id: str, job: dict) -> str:
+    meta = job.get("meta") or {}
+    return (
+        f"job={job_id} status={job.get('status') or '-'} "
+        f"user={meta.get('user_id') or '-'} task={meta.get('task_id') or '-'} "
+        f"file={meta.get('filename') or '-'} lang={job.get('language') or '-'}"
+    )
 
 
 def _check_auth(request: Request) -> None:
@@ -216,9 +243,11 @@ async def _run_job(job_id: str, job_input: dict, webhook: str | None) -> None:
             )
             return
         meta = job.get("meta", {})
+        queued_at = job.get("queued_at", time.time())
         job["status"] = "IN_PROGRESS"
         job["started_at"] = time.time()
         t0 = time.time()
+        queue_wait = t0 - queued_at
         who = (
             f"job={job_id} user={meta.get('user_id', '-')} "
             f"task={meta.get('task_id', '-')} file={meta.get('filename', '-')} "
@@ -226,35 +255,43 @@ async def _run_job(job_id: str, job_input: dict, webhook: str | None) -> None:
         )
         print(
             f"{LOG_TAG} START {who} dur={meta.get('video_duration')}s "
-            f"size={meta.get('file_size')} queue_wait="
-            f"{t0 - job.get('queued_at', t0):.1f}s",
+            f"size={meta.get('file_size')} queue_wait={queue_wait:.1f}s "
+            f"gpu_free_mb={_gpu_free_mb()} "
+            f"active={_active_job_count()}/{MAX_CONCURRENCY} "
+            f"active_jobs=[{_active_jobs_summary()}]",
             flush=True,
         )
         try:
             output = await asyncio.to_thread(run_inference, job_input)
+            elapsed = time.time() - t0
             if output.get("error"):
                 job.update(status="FAILED", error=output["error"])
                 print(
                     f"{LOG_TAG} DONE {who} status=FAILED "
-                    f"elapsed={time.time() - t0:.1f}s err={output['error'][:300]}",
+                    f"elapsed={elapsed:.1f}s queue_wait={queue_wait:.1f}s "
+                    f"model={output.get('model', '-')} "
+                    f"err={output['error'][:300]}",
                     flush=True,
                 )
             else:
                 job.update(status="COMPLETED", output=output)
                 print(
                     f"{LOG_TAG} DONE {who} status=COMPLETED "
-                    f"elapsed={time.time() - t0:.1f}s "
-                    f"chars={len(output.get('transcript') or '')}",
+                    f"elapsed={elapsed:.1f}s queue_wait={queue_wait:.1f}s "
+                    f"model={output.get('model', '-')} "
+                    f"chars={len(output.get('transcript') or '')} "
+                    f"segments={len(output.get('segments') or [])}",
                     flush=True,
                 )
         except Exception as exc:
-            traceback.print_exc()
             job.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
             print(
                 f"{LOG_TAG} DONE {who} status=FAILED "
-                f"elapsed={time.time() - t0:.1f}s err={type(exc).__name__}: {exc}",
+                f"elapsed={time.time() - t0:.1f}s queue_wait={queue_wait:.1f}s "
+                f"err={type(exc).__name__}: {exc}",
                 flush=True,
             )
+            traceback.print_exc()
         finally:
             job["finished_at"] = time.time()
     if webhook:
@@ -285,15 +322,28 @@ class RunRequest(BaseModel):
 
 @app.get("/health")
 async def health():
+    global _last_health_snapshot
     statuses = [job.get("status") for job in JOBS.values()]
+    gpu_free = _gpu_free_mb()
+    in_progress = sum(1 for s in statuses if s == "IN_PROGRESS")
+    queued = sum(1 for s in statuses if s == "IN_QUEUE")
+    snapshot = (in_progress, queued, gpu_free)
+    if snapshot != _last_health_snapshot:
+        _last_health_snapshot = snapshot
+        print(
+            f"{LOG_TAG} HEALTH status=ok in_progress={in_progress} queued={queued} "
+            f"max_concurrency={MAX_CONCURRENCY} gpu_free_mb={gpu_free} "
+            f"active_jobs=[{_active_jobs_summary()}]",
+            flush=True,
+        )
     return {
         "status": "ok",
         "service": SERVICE_NAME,
         "version": WORKER_VERSION,
-        "gpu_free_mb": _gpu_free_mb(),
+        "gpu_free_mb": gpu_free,
         "max_concurrency": MAX_CONCURRENCY,
-        "in_progress": sum(1 for s in statuses if s == "IN_PROGRESS"),
-        "queued": sum(1 for s in statuses if s == "IN_QUEUE"),
+        "in_progress": in_progress,
+        "queued": queued,
     }
 
 
@@ -318,7 +368,11 @@ async def run(req: RunRequest, request: Request):
         )
 
     job_id = f"ml-{uuid.uuid4().hex[:12]}"
+    active_before = _active_job_count()
+    queued_before = sum(1 for job in JOBS.values() if job.get("status") == "IN_QUEUE")
+    active_summary = _active_jobs_summary()
     hint = _next_queue_status()
+    gpu_free = _gpu_free_mb()
     meta = {
         "user_id": job_input.get("user_id"),
         "task_id": job_input.get("task_id"),
@@ -335,14 +389,24 @@ async def run(req: RunRequest, request: Request):
         "meta": meta,
         "language": language,
     }
+    raw_url = str(job_input.get("video_url") or job_input.get("url") or "")
+    remote = request.client.host if request.client else "-"
     print(
         f"{LOG_TAG} SUBMIT job={job_id} user={meta.get('user_id', '-')} "
         f"task={meta.get('task_id', '-')} file={meta.get('filename', '-')} "
         f"dur={meta.get('video_duration')}s size={meta.get('file_size')} "
         f"lang={language} status={hint} "
-        f"url={str(job_input.get('video_url') or job_input.get('url'))[:100]}",
+        f"active={active_before}/{MAX_CONCURRENCY} queued={queued_before} "
+        f"gpu_free_mb={gpu_free} remote={remote} "
+        f"webhook={'yes' if req.webhook else 'no'} url={_redact_url(raw_url)}",
         flush=True,
     )
+    if hint == "IN_QUEUE":
+        print(
+            f"{LOG_TAG} QUEUED job={job_id} reason=concurrency "
+            f"active_jobs=[{active_summary}]",
+            flush=True,
+        )
     task = asyncio.create_task(_run_job(job_id, job_input, req.webhook))
     task.add_done_callback(_log_task_error)
     return {"id": job_id, "status": hint}
@@ -398,13 +462,25 @@ async def cancel(job_id: str, request: Request):
     _check_auth(request)
     job = JOBS.get(job_id)
     if not job:
+        print(f"{LOG_TAG} CANCEL_MISS job={job_id} (not found)", flush=True)
         return {"id": job_id, "status": "error", "error": "job not found"}
     if job["status"] == "IN_QUEUE":
+        waited = time.time() - (job.get("queued_at") or time.time())
         job["status"] = "CANCELLED"
         job["error"] = "cancelled (fallback path)"
         job["finished_at"] = time.time()
-        print(f"{LOG_TAG} CANCEL job={job_id} (queued job freed)", flush=True)
+        print(
+            f"{LOG_TAG} CANCEL {_job_brief(job_id, job)} "
+            f"queue_wait={waited:.1f}s active_jobs=[{_active_jobs_summary()}] "
+            f"(queued job freed)",
+            flush=True,
+        )
         return {"id": job_id, "status": "CANCELLED"}
+    print(
+        f"{LOG_TAG} CANCEL_IGNORED {_job_brief(job_id, job)} "
+        f"(in-flight, cannot cancel)",
+        flush=True,
+    )
     return {
         "id": job_id,
         "status": job["status"],
@@ -417,5 +493,12 @@ if __name__ == "__main__":
     # Lookup is through the reverse SSH tunnel only; do not bind the public
     # interface. Override only for an explicit local test.
     host = os.environ.get("LIPREAD_ML_BIND_HOST", "127.0.0.1")
-    print(f"{LOG_TAG} starting version={WORKER_VERSION} port={port} host={host}", flush=True)
+    print(
+        f"{LOG_TAG} STARTING version={WORKER_VERSION} port={port} host={host} "
+        f"max_concurrency={MAX_CONCURRENCY} "
+        f"gpu_free_mb={_gpu_free_mb()} "
+        f"webhook_timeout={WEBHOOK_TIMEOUT_S}s webhook_attempts={WEBHOOK_MAX_ATTEMPTS} "
+        f"job_retention={JOB_RETENTION_S:.0f}s",
+        flush=True,
+    )
     uvicorn.run(app, host=host, port=port)

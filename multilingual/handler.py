@@ -42,7 +42,22 @@ try:
 except ImportError:  # cgpu runs the same inference code without the serverless SDK
     runpod = None
 
-WORKER_VERSION = "2026-12-22"
+WORKER_VERSION = "2026-12-25"
+LOG_TAG = f"[{(os.environ.get('LIPREAD_ML_SERVICE_NAME') or 'multilingual').strip()}]"
+
+
+def _redact_url(url: str) -> str:
+    """Never log presigned query strings (R2 signatures / tokens)."""
+    return str(url or "").split("?", 1)[0][:160]
+
+
+def _job_label(job_input: dict, language: str) -> str:
+    return (
+        f"task={job_input.get('task_id') or '-'} "
+        f"user={job_input.get('user_id') or '-'} "
+        f"file={job_input.get('filename') or '-'} "
+        f"lang={language or '-'}"
+    )
 
 
 def _env_number(name: str, default, cast, minimum):
@@ -93,7 +108,7 @@ def _is_retryable_download_error(exc: BaseException) -> bool:
     )
 
 
-def _download(url: str, dest: Path) -> None:
+def _download(url: str, dest: Path, label: str = "") -> None:
     """Download with bounded retries for transient network/5xx errors."""
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         try:
@@ -108,8 +123,10 @@ def _download(url: str, dest: Path) -> None:
                 raise
             delay = DOWNLOAD_BACKOFF_S * (2 ** (attempt - 1))
             print(
-                f"[multilingual] download retry attempt={attempt}/{DOWNLOAD_ATTEMPTS} "
-                f"in {delay:.1f}s error={type(exc).__name__}: {exc!r}",
+                f"{LOG_TAG} infer download_retry {label} "
+                f"attempt={attempt}/{DOWNLOAD_ATTEMPTS} in {delay:.1f}s "
+                f"url={_redact_url(url)} "
+                f"error={type(exc).__name__}: {exc!r}",
                 flush=True,
             )
             if delay:
@@ -125,11 +142,12 @@ def _has_audio(path: Path) -> bool:
     return bool(probe.stdout.strip())
 
 
-def _ensure_audio(path: Path, work: Path) -> Path:
+def _ensure_audio(path: Path, work: Path, label: str = "") -> Path:
     """The MultiVSR preprocessor extracts audio; silent clips need a tiny
     silent track so its wavfile.read does not hit pdb/EOF."""
     if _has_audio(path):
         return path
+    print(f"{LOG_TAG} infer silence_pad {label} (input has no audio stream)", flush=True)
     out = work / "with_silence.mp4"
     subprocess.run(
         [
@@ -252,8 +270,10 @@ def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess
     )
 
 
-def _transcribe_cmlr(video: Path, work: Path) -> str:
+def _transcribe_cmlr(video: Path, work: Path, label: str = "") -> str:
     _link_cmlr_weights()
+    t0 = time.time()
+    print(f"{LOG_TAG} infer cmlr_start {label} bytes={video.stat().st_size}", flush=True)
     proc = _run(
         [
             sys.executable, "infer.py",
@@ -265,12 +285,23 @@ def _transcribe_cmlr(video: Path, work: Path) -> str:
         cwd=MPC_DIR,
         timeout=600,
     )
+    elapsed = time.time() - t0
     if proc.returncode != 0:
+        print(
+            f"{LOG_TAG} infer cmlr_failed {label} elapsed={elapsed:.1f}s "
+            f"rc={proc.returncode}",
+            flush=True,
+        )
         raise RuntimeError(f"CMLR inference failed: {proc.stderr[-1500:] or proc.stdout[-1500:]}")
     matches = re.findall(r"^hyp:\s*(.+)$", proc.stdout, flags=re.MULTILINE)
     if not matches:
         raise RuntimeError(f"CMLR produced no hypothesis: {proc.stdout[-1000:]}")
-    return matches[-1].strip()
+    text = matches[-1].strip()
+    print(
+        f"{LOG_TAG} infer cmlr_done {label} elapsed={elapsed:.1f}s chars={len(text)}",
+        flush=True,
+    )
+    return text
 
 
 def _pick_crop(prep_dir: Path) -> Path:
@@ -280,9 +311,11 @@ def _pick_crop(prep_dir: Path) -> Path:
     return crops[0]
 
 
-def _transcribe_multivsr(video: Path, language: str, work: Path) -> str:
-    prepared = _ensure_audio(video, work)
+def _transcribe_multivsr(video: Path, language: str, work: Path, label: str = "") -> str:
+    prepared = _ensure_audio(video, work, label=label)
     prep_dir = work / "prep"
+    t_prep = time.time()
+    print(f"{LOG_TAG} infer multivsr_preprocess_start {label}", flush=True)
     prep = _run(
         [
             sys.executable, str(MULTIVSR_DIR / "preprocess/run_pipeline.py"),
@@ -295,7 +328,13 @@ def _transcribe_multivsr(video: Path, language: str, work: Path) -> str:
         cwd=MULTIVSR_DIR / "preprocess",
         timeout=600,
     )
+    prep_elapsed = time.time() - t_prep
     if prep.returncode != 0:
+        print(
+            f"{LOG_TAG} infer multivsr_preprocess_failed {label} "
+            f"elapsed={prep_elapsed:.1f}s rc={prep.returncode}",
+            flush=True,
+        )
         raise RuntimeError(f"MultiVSR preprocess failed: {prep.stderr[-1500:] or prep.stdout[-1500:]}")
 
     crop = _pick_crop(prep_dir)
@@ -308,7 +347,14 @@ def _transcribe_multivsr(video: Path, language: str, work: Path) -> str:
         ],
         check=True, timeout=120,
     )
+    print(
+        f"{LOG_TAG} infer multivsr_preprocess_done {label} "
+        f"elapsed={prep_elapsed:.1f}s crop_bytes={crop_mp4.stat().st_size}",
+        flush=True,
+    )
 
+    t_inf = time.time()
+    print(f"{LOG_TAG} infer multivsr_inference_start {label}", flush=True)
     proc = _run(
         [
             sys.executable, "inference.py",
@@ -323,12 +369,24 @@ def _transcribe_multivsr(video: Path, language: str, work: Path) -> str:
         cwd=MULTIVSR_DIR,
         timeout=600,
     )
+    inf_elapsed = time.time() - t_inf
     if proc.returncode != 0:
+        print(
+            f"{LOG_TAG} infer multivsr_inference_failed {label} "
+            f"elapsed={inf_elapsed:.1f}s rc={proc.returncode}",
+            flush=True,
+        )
         raise RuntimeError(f"MultiVSR inference failed: {proc.stderr[-1500:] or proc.stdout[-1500:]}")
     matches = re.findall(r"^Transcription:\s*(.+)$", proc.stdout, flags=re.MULTILINE)
     if not matches:
         raise RuntimeError(f"MultiVSR produced no transcript: {proc.stdout[-1000:]}")
-    return matches[-1].strip()
+    text = matches[-1].strip()
+    print(
+        f"{LOG_TAG} infer multivsr_inference_done {label} "
+        f"elapsed={inf_elapsed:.1f}s chars={len(text)}",
+        flush=True,
+    )
+    return text
 
 
 def run_inference(job_input: dict) -> dict:
@@ -347,33 +405,75 @@ def run_inference(job_input: dict) -> dict:
     except (TypeError, ValueError):
         max_seconds = 0
 
+    who = _job_label(job_input, language)
+    model = "cmlr" if language in CMLR_LANGS else "multivsr"
+    t0 = time.time()
+    stage = "download"
     with tempfile.TemporaryDirectory(prefix="lipread-ml-") as tmp:
         work = Path(tmp)
         video = work / "input.mp4"
         try:
-            _download(url, video)
+            print(
+                f"{LOG_TAG} infer START {who} model={model} "
+                f"max_seconds={max_seconds} "
+                f"requested_duration={job_input.get('video_duration')} "
+                f"url={_redact_url(url)}",
+                flush=True,
+            )
+            t_dl = time.time()
+            _download(url, video, label=who)
+            print(
+                f"{LOG_TAG} infer downloaded {who} bytes={video.stat().st_size} "
+                f"elapsed={time.time() - t_dl:.1f}s",
+                flush=True,
+            )
             if max_seconds > 0:
+                stage = "trim"
+                before = video.stat().st_size
+                t_trim = time.time()
                 video = _trim_video(video, max_seconds, work)
+                print(
+                    f"{LOG_TAG} infer trimmed {who} max_seconds={max_seconds} "
+                    f"bytes={before}->{video.stat().st_size} "
+                    f"elapsed={time.time() - t_trim:.1f}s",
+                    flush=True,
+                )
+            stage = "inference"
             if language in CMLR_LANGS:
-                text = _transcribe_cmlr(video, work)
+                text = _transcribe_cmlr(video, work, label=who)
                 model = "cmlr"
             else:
-                text = _transcribe_multivsr(video, language, work)
+                text = _transcribe_multivsr(video, language, work, label=who)
                 model = "multivsr"
+            stage = "postprocess"
             duration = _probe_duration(video)
             if duration <= 0:
                 try:
                     duration = float(job_input.get("video_duration") or 0)
                 except (TypeError, ValueError):
                     duration = 0.0
+            segments = _build_segments(text, duration)
+            elapsed = time.time() - t0
+            print(
+                f"{LOG_TAG} infer DONE {who} status=COMPLETED "
+                f"model={model} elapsed={elapsed:.1f}s duration={duration:.1f}s "
+                f"chars={len(text)} segments={len(segments)}",
+                flush=True,
+            )
             return {
                 "transcript": text,
                 "language": language,
                 "model": model,
-                "segments": _build_segments(text, duration),
+                "segments": segments,
                 "error": None,
             }
         except Exception as exc:
+            print(
+                f"{LOG_TAG} infer FAILED {who} stage={stage} "
+                f"elapsed={time.time() - t0:.1f}s "
+                f"err={type(exc).__name__}: {str(exc)[:1000]}",
+                flush=True,
+            )
             return {
                 "error": f"{type(exc).__name__}: {exc}",
                 "language": language,
