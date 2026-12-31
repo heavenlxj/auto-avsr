@@ -3,8 +3,8 @@
 # Model weights are NOT baked into this image. They are provided via RunPod
 # Model Caching (endpoint config -> Model: aaahmet/silent-lip-reader-model),
 # which mounts the HF repo under /runpod-volume/huggingface-cache/hub/.
-# handler.py resolves that path automatically (falls back to local /app/models
-# or a one-time HF download at cold start if caching is not configured).
+# The tiny tokenizer files (~400KB) ARE baked in so every cold start is
+# deterministic and never falls back to HuggingFace Hub downloads.
 FROM pytorch/pytorch:2.2.2-cuda12.1-cudnn8-runtime
 
 WORKDIR /app
@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         libgl1 \
         libglib2.0-0 \
+        curl \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Python deps. torch/torchvision/torchaudio come from the base image.
@@ -25,8 +27,17 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY handler.py .
 COPY engine/ ./engine/
 
-# Empty model dir (fallback for local testing / non-cached deploys)
-RUN mkdir -p /app/models
+# Tokenizer files are tiny (~400KB) and baked into the image; weights stay on
+# the RunPod model cache. This avoids cold-start HF downloads / filelock noise.
+RUN mkdir -p /app/models \
+    && curl -fsSL --retry 3 --retry-delay 2 \
+        https://huggingface.co/aaahmet/silent-lip-reader-model/resolve/main/unigram5000.model \
+        -o /app/models/unigram5000.model \
+    && curl -fsSL --retry 3 --retry-delay 2 \
+        https://huggingface.co/aaahmet/silent-lip-reader-model/resolve/main/unigram5000_units.txt \
+        -o /app/models/unigram5000_units.txt \
+    && test -s /app/models/unigram5000.model \
+    && test -s /app/models/unigram5000_units.txt
 
 # Env
 ENV LIPREAD_MODELS_DIR=/app/models \

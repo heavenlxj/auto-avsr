@@ -46,6 +46,36 @@ sys.path.insert(0, os.path.join(HERE, "engine"))
 # Local model files (baked into the image or via RunPod cached models).
 MODELS_DIR = os.environ.get("LIPREAD_MODELS_DIR", os.path.join(HERE, "models"))
 DETECTOR = os.environ.get("LIPREAD_DETECTOR", "mediapipe")
+HF_REPO_ID = "aaahmet/silent-lip-reader-model"
+
+
+def _download_model_file(filename: str, dest: str) -> None:
+    """Fallback: direct HTTP download from the HF model repo.
+
+    Avoids huggingface_hub's filelock cache layer, which on RunPod cold starts
+    can print a noisy-but-harmless
+    ``Exception ignored in: BaseFileLock.__del__`` traceback during GC. The
+    tokenizer files are baked into the image, so this path only runs if the
+    model cache and local files are both missing.
+    """
+    import urllib.request
+
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    url = f"https://huggingface.co/{HF_REPO_ID}/resolve/main/{filename}"
+    req = urllib.request.Request(url, headers={"User-Agent": "lipread-worker/1.0"})
+    tmp = f"{dest}.part"
+    try:
+        with urllib.request.urlopen(req, timeout=300) as src, open(tmp, "wb") as out:
+            import shutil
+
+            shutil.copyfileobj(src, out)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def _resolve_device():
@@ -59,10 +89,8 @@ def _resolve_device():
 
 
 def _model_files():
-    """Resolve model files: RunPod cached models → local MODELS_DIR → HF download."""
+    """Resolve model files: local baked files → RunPod cache → direct HTTP."""
     import glob
-
-    import huggingface_hub
 
     names = {
         "ckpt": "pytorch_model.pt",
@@ -88,11 +116,9 @@ def _model_files():
         if cached:
             out[key] = cached
             continue
-        # 3) Cold-start fallback: download from HF (only if no cache configured)
-        os.makedirs(MODELS_DIR, exist_ok=True)
-        out[key] = huggingface_hub.hf_hub_download(
-            repo_id="aaahmet/silent-lip-reader-model", filename=fname
-        )
+        # 3) Cold-start fallback: direct HTTP into MODELS_DIR (no HF filelock)
+        _download_model_file(fname, local)
+        out[key] = local
     return out["ckpt"], out["sp"], out["dict"]
 
 
