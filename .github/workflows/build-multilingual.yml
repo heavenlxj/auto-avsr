@@ -2,7 +2,7 @@ name: Build multilingual worker
 
 on:
   push:
-    branches: [feature/multilingual-worker]
+    branches: [main, feature/multilingual-worker]
     paths:
       - "multilingual/**"
       - ".github/workflows/build-multilingual.yml"
@@ -34,7 +34,9 @@ jobs:
           file: ./multilingual/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/heavenlxj/auto-avsr-multilingual:latest
+          tags: |
+            ghcr.io/heavenlxj/auto-avsr-multilingual:latest
+            ghcr.io/heavenlxj/auto-avsr-multilingual:v5
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
