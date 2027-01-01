@@ -54,9 +54,9 @@ def _download_model_file(filename: str, dest: str) -> None:
 
     Avoids huggingface_hub's filelock cache layer, which on RunPod cold starts
     can print a noisy-but-harmless
-    ``Exception ignored in: BaseFileLock.__del__`` traceback during GC. The
-    tokenizer files are baked into the image, so this path only runs if the
-    model cache and local files are both missing.
+    ``Exception ignored in: BaseFileLock.__del__`` traceback during GC.
+    Tokenizer files (~400KB total) are fetched once per cold start into
+    MODELS_DIR; the large weight should come from the RunPod model cache.
     """
     import urllib.request
 

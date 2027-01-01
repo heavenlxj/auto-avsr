@@ -67,7 +67,7 @@ LIPREAD_MODELS_DIR=/path/to/models python handler.py
 ```
 
 冒烟测试经验（见 TEST_REPORT.md）：
-- mediapipe 必须 ==0.10.9（0.10.14+ 移除 mp.solutions API）
+- mediapipe 固定在 ==0.10.15（0.10.9 已从 PyPI 移除；0.10.15 仍保留 mp.solutions API）
 - engine 的 np.load 需 allow_pickle=True（numpy 1.26+）
 - git clone 拉 HF Space 需 git-lfs，否则 npy 文件是 LFS 指针
 
