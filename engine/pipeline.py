@@ -60,9 +60,14 @@ def normalize_video(path, hflip=False, fps=25, max_seconds=None):
         max_dim = 960
     vf = (["hflip"] if hflip else []) + [f"fps={fps}"]
     if max_dim > 0:
+        # force_original_aspect_ratio=decrease can produce an odd dimension
+        # (e.g. 2160x2218 -> 935x960, 1920x1250 -> 960x625); libx264 with
+        # yuv420p then fails with rc=187 "width not divisible by 2". Pad both
+        # axes to even without changing the scale box.
         vf.append(
             f"scale=w='min({max_dim},iw)':h='min({max_dim},ih)':"
-            f"force_original_aspect_ratio=decrease"
+            f"force_original_aspect_ratio=decrease,"
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2"
         )
     cmd = [_ffmpeg_exe(), "-y"]
     if max_seconds:
